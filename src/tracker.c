@@ -948,58 +948,71 @@ static void blur(const trk_grid_t *g, float *p, double sigma_m) {
         k[i + r] = exp(-0.5 * (i * g->cell / sigma_m) * (i * g->cell / sigma_m));
         ks += k[i + r];
     }
-    int    nx = g->nx, ny = g->ny;
-    float *tmp = malloc(sizeof(float) * (size_t)nx * ny);
-    for (int y = 0; y < ny; y++)
-        for (int x = 0; x < nx; x++) {
-            double s = 0;
+    /*
+     * Taps outer, cells inner: each cell still sums its in-range taps in the
+     * same order (same result), but the inner loops are branch-free and vectorise.
+     */
+    int     nx = g->nx, ny = g->ny;
+    double *acc = malloc(sizeof(double) * (size_t)nx + sizeof(float) * (size_t)nx * ny);
+    float  *tmp = (float *)(acc + nx);
+    for (int pass = 0; pass < 2; pass++) { /* rows into tmp, then columns back into p */
+        const float *src = pass ? tmp : p;
+        float       *dst = pass ? p : tmp;
+        for (int y = 0; y < ny; y++) {
+            for (int x = 0; x < nx; x++) acc[x] = 0;
             for (int i = -r; i <= r; i++) {
-                int xx = x + i;
-                if (xx >= 0 && xx < nx) s += k[i + r] * p[y * nx + xx];
+                int lo = 0, hi = nx, off;
+                if (pass == 0) {
+                    off = y * nx + i;
+                    if (i < 0) lo = -i;
+                    else hi = nx - i;
+                } else {
+                    if (y + i < 0 || y + i >= ny) continue;
+                    off = (y + i) * nx;
+                }
+                double ki = k[i + r];
+                for (int x = lo; x < hi; x++) acc[x] += ki * src[off + x];
             }
-            tmp[y * nx + x] = (float)(s / ks);
+            for (int x = 0; x < nx; x++) dst[y * nx + x] = (float)(acc[x] / ks);
         }
-    for (int y = 0; y < ny; y++)
-        for (int x = 0; x < nx; x++) {
-            double s = 0;
-            for (int i = -r; i <= r; i++) {
-                int yy = y + i;
-                if (yy >= 0 && yy < ny) s += k[i + r] * tmp[yy * nx + x];
-            }
-            p[y * nx + x] = (float)(s / ks);
-        }
-    free(tmp);
+    }
+    free(acc);
 }
 
-/* Normalize over inside cells, return mean / 1-sigma radius. */
+/* Normalize over inside cells, return mean / 1-sigma radius. err NULL: mean only, p not normalized. */
 static void moments(const trk_grid_t *g, float *p, double *mx, double *my, double *err) {
-    int    nc = g->nx * g->ny;
+    /* walk rows and columns instead of cell_center(): same values, no divisions */
     double s = 0, sx = 0, sy = 0;
-    for (int c = 0; c < nc; c++) {
-        if (!g->inside[c]) {
-            p[c] = 0;
-            continue;
+    for (int cy = 0, c = 0; cy < g->ny; cy++) {
+        double y = g->y0 + (cy + 0.5) * g->cell;
+        for (int cx = 0; cx < g->nx; cx++, c++) {
+            if (!g->inside[c]) {
+                p[c] = 0;
+                continue;
+            }
+            double x = g->x0 + (cx + 0.5) * g->cell;
+            s += p[c];
+            sx += p[c] * x;
+            sy += p[c] * y;
         }
-        double x, y;
-        cell_center(g, c, &x, &y);
-        s += p[c];
-        sx += p[c] * x;
-        sy += p[c] * y;
     }
     if (s <= 0) {
         *mx = *my = 0;
-        *err      = 99;
+        if (err) *err = 99;
         return;
     }
-    *mx      = sx / s;
-    *my      = sy / s;
-    double v = 0;
-    for (int c = 0; c < nc; c++) {
-        if (!p[c]) continue;
-        p[c] = (float)(p[c] / s);
-        double x, y;
-        cell_center(g, c, &x, &y);
-        v += p[c] * ((x - *mx) * (x - *mx) + (y - *my) * (y - *my));
+    double ax = sx / s, ay = sy / s, v = 0;
+    *mx = ax;
+    *my = ay;
+    if (!err) return;
+    for (int cy = 0, c = 0; cy < g->ny; cy++) {
+        double y = g->y0 + (cy + 0.5) * g->cell;
+        for (int cx = 0; cx < g->nx; cx++, c++) {
+            if (!p[c]) continue;
+            p[c]     = (float)(p[c] / s);
+            double x = g->x0 + (cx + 0.5) * g->cell;
+            v += p[c] * ((x - ax) * (x - ax) + (y - ay) * (y - ay));
+        }
     }
     *err = sqrt(v);
 }
@@ -1083,12 +1096,16 @@ static void update_device(tracker_t *t, trk_device_t *d, double now, float *ll) 
     moments(g, d->post, &d->pos[0], &d->pos[1], &d->err); /* also normalises post */
     if (t->params.est_power != 1) {
         /* the mean of a wide posterior drifts towards the room's middle; weight the likeliest cells more */
-        float  mx = 0;
-        double e;
+        float mx = 0;
         for (int c = 0; c < nc; c++)
             if (d->post[c] > mx) mx = d->post[c];
-        for (int c = 0; c < nc; c++) ll[c] = mx > 0 ? (float)pow(d->post[c] / mx, t->params.est_power) : 0;
-        moments(g, ll, &d->pos[0], &d->pos[1], &e);
+        /* x^4 by squaring matches pow() bit for bit on every float in [0, 1], and is much cheaper */
+        bool sq = t->params.est_power == 4;
+        for (int c = 0; c < nc; c++) {
+            double x = d->post[c] / mx, x2 = x * x;
+            ll[c] = mx > 0 ? (float)(sq ? x2 * x2 : pow(x, t->params.est_power)) : 0;
+        }
+        moments(g, ll, &d->pos[0], &d->pos[1], NULL);
     }
     d->post_t  = now;
     d->has_pos = true;
