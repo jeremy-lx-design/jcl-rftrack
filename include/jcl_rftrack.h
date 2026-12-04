@@ -51,6 +51,8 @@ typedef struct {
     char   name[32];
     char   fw[32];  /* firmware version */
     char   slot[8]; /* running app partition */
+    char   chip[16];  /* "esp32s3"; empty if the node doesn't say */
+    char   board[28]; /* jcl-esp-boards id; empty if the node doesn't say (counts as "devkit") */
     bool   ota;     /* has an OTA slot (can be updated remotely) */
     double pos[3];
     bool   online;

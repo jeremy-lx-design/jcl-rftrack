@@ -347,6 +347,10 @@ void trk_on_status(tracker_t *t, const char *node_id, const char *json, double n
         snprintf(n->fw, sizeof(n->fw), "%s", v->valuestring);
     if (cJSON_IsString(v = cJSON_GetObjectItemCaseSensitive(o, "slot")))
         snprintf(n->slot, sizeof(n->slot), "%s", v->valuestring);
+    if (cJSON_IsString(v = cJSON_GetObjectItemCaseSensitive(o, "chip")))
+        snprintf(n->chip, sizeof(n->chip), "%s", v->valuestring);
+    if (cJSON_IsString(v = cJSON_GetObjectItemCaseSensitive(o, "board")))
+        snprintf(n->board, sizeof(n->board), "%s", v->valuestring);
     if ((v = cJSON_GetObjectItemCaseSensitive(o, "ota"))) n->ota = cJSON_IsTrue(v);
     if (cJSON_IsArray(v = cJSON_GetObjectItemCaseSensitive(o, "pos")) && cJSON_GetArraySize(v) == 3) {
         double p[3];
